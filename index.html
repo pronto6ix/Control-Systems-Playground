@@ -1,0 +1,371 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Control Systems Playground</title>
+  <style>
+    :root {
+      --bg: #e9eef2;
+      --panel: #f6f9fb;
+      --ink: #14213d;
+      --mute: #5b6b7f;
+      --grid: #cbd6e0;
+      --line: #b7c6d4;
+      --ref: #d9480f;
+      --out: #1d5fd1;
+      --ctl: #2b8a6e;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #101820;
+        --panel: #18232e;
+        --ink: #e6edf3;
+        --mute: #93a4b5;
+        --grid: #2a3a4a;
+        --line: #34475a;
+        --ref: #ff9a62;
+        --out: #6aa6ff;
+        --ctl: #5fd3a8;
+      }
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+    }
+    main { max-width: 760px; margin: 0 auto; padding: 20px 14px 40px; }
+    h1 { font-size: 26px; margin: 0 0 4px; }
+    .sub { color: var(--mute); margin: 0 0 16px; }
+
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 12px;
+      margin-bottom: 12px;
+    }
+    canvas { display: block; width: 100%; }
+
+    .legend { display: flex; gap: 16px; flex-wrap: wrap; color: var(--mute); font-size: 13px; margin-bottom: 6px; }
+    .legend i { display: inline-block; width: 14px; height: 3px; margin-right: 6px; vertical-align: middle; }
+
+    .metrics { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
+    @media (min-width: 560px) { .metrics { grid-template-columns: repeat(4, 1fr); } }
+    .metrics div { border-left: 3px solid var(--line); padding-left: 8px; }
+    .metrics b { display: block; font-size: 19px; font-weight: 600; }
+    .metrics span { color: var(--mute); font-size: 13px; }
+
+    .row {
+      display: grid;
+      grid-template-columns: 110px 1fr 48px;
+      align-items: center;
+      gap: 10px;
+      min-height: 38px;
+    }
+    .row output { text-align: right; }
+    input[type="range"] { width: 100%; accent-color: var(--out); }
+    select {
+      font: inherit; color: var(--ink); background: var(--bg);
+      border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px;
+    }
+    label { cursor: pointer; }
+    :focus-visible { outline: 2px solid var(--out); outline-offset: 2px; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Control systems playground</h1>
+  <p class="sub">Tune a PID controller and watch the closed-loop step response change.</p>
+
+  <div class="card">
+    <div class="legend">
+      <span><i style="background: var(--ref)"></i>Setpoint</span>
+      <span><i style="background: var(--out)"></i>Output</span>
+      <span><i style="background: var(--ctl)"></i>Control effort</span>
+    </div>
+    <canvas id="plot"></canvas>
+    <canvas id="plot2"></canvas>
+  </div>
+
+  <div class="card metrics">
+    <div><b id="m-rise">–</b><span>Rise time (10–90%)</span></div>
+    <div><b id="m-os">–</b><span>Overshoot</span></div>
+    <div><b id="m-set">–</b><span>Settling time (2%)</span></div>
+    <div><b id="m-ss">–</b><span>Steady-state error</span></div>
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <label for="plant">Plant</label>
+      <select id="plant">
+        <option value="first">First-order lag</option>
+        <option value="second" selected>Second-order (rings)</option>
+      </select>
+      <span></span>
+    </div>
+    <div class="row"><label for="kp">Kp</label><input id="kp" type="range" min="0" max="20" step="0.1" value="2"><output id="kp-val"></output></div>
+    <div class="row"><label for="ki">Ki</label><input id="ki" type="range" min="0" max="15" step="0.1" value="1"><output id="ki-val"></output></div>
+    <div class="row"><label for="kd">Kd</label><input id="kd" type="range" min="0" max="5" step="0.05" value="0.5"><output id="kd-val"></output></div>
+    <div class="row"><label for="umax">Output limit</label><input id="umax" type="range" min="1" max="10" step="0.5" value="3"><output id="umax-val"></output></div>
+    <div class="row">
+      <label for="aw">Anti-windup</label>
+      <input id="aw" type="checkbox" checked>
+      <span></span>
+    </div>
+  </div>
+</main>
+
+<script>
+  const canvas = document.getElementById("plot");
+  const ctx = canvas.getContext("2d");
+  const canvas2 = document.getElementById("plot2");
+  const ctx2 = canvas2.getContext("2d");
+
+  // --- Simulation settings ---
+  const T_END = 10;
+  const DT = 0.01;
+  const TAU = 1;
+  const WN = 2;
+  const ZETA = 0.3;
+
+  // --- Tunable values (the controls change these) ---
+  let KP = 2;
+  let KI = 1;
+  let KD = 0.5;
+  let U_MAX = 3;
+  let ANTIWINDUP = true;
+  let PLANT = "second";
+
+  function simulate(r) {
+    const times = [];
+    const outputs = [];
+    const controls = [];
+    let y = 0;
+    let v = 0;
+    let yPrev = 0;
+    let integral = 0;
+    const steps = Math.round(T_END / DT);
+    for (let i = 0; i < steps; i++) {
+      times.push(i * DT);
+      outputs.push(y);
+
+      const e = r - y;
+      const dy = (y - yPrev) / DT;
+      yPrev = y;
+
+      const uRaw = KP * e + KI * integral - KD * dy;
+      const u = Math.max(-U_MAX, Math.min(U_MAX, uRaw));
+      controls.push(u);
+
+      const saturated = uRaw !== u;
+      if (!(ANTIWINDUP && saturated)) {
+        integral = integral + e * DT;
+      }
+
+      if (PLANT === "first") {
+        y = y + ((u - y) / TAU) * DT;
+      } else {
+        const accel = WN * WN * (u - y) - 2 * ZETA * WN * v;
+        v = v + accel * DT;
+        y = y + v * DT;
+      }
+    }
+    return { times, outputs, controls };
+  }
+
+  // --- Colors come from the CSS variables, so dark mode works ---
+  function css(name) {
+    return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  }
+
+  // --- Canvas sizing: fit the container and stay sharp on high-DPI screens ---
+  const H1 = 300;
+  const H2 = 120;
+  let W = 600;   // logical width in CSS pixels, updated on every redraw
+
+  function setupCanvas(c, cx, h) {
+    const dpr = window.devicePixelRatio || 1;
+    W = c.clientWidth;
+    c.style.height = h + "px";
+    c.width = Math.round(W * dpr);
+    c.height = Math.round(h * dpr);
+    cx.setTransform(dpr, 0, 0, dpr, 0, 0);   // draw in CSS pixels, rendered at full resolution
+  }
+
+  // --- Plot layout ---
+  const M = { left: 40, right: 10, top: 10, bottom: 25 };
+  const Y_MIN = 0;
+  const Y_MAX = 1.6;
+
+  function toX(t) {
+    return M.left + (t / T_END) * (W - M.left - M.right);
+  }
+  function toY(y) {
+    const plotH = H1 - M.top - M.bottom;
+    const clamped = Math.max(Y_MIN, Math.min(Y_MAX, y));
+    return M.top + plotH - ((clamped - Y_MIN) / (Y_MAX - Y_MIN)) * plotH;
+  }
+
+  // --- Drawing: output plot ---
+  function drawGrid() {
+    ctx.strokeStyle = css("--grid");
+    ctx.fillStyle = css("--mute");
+    ctx.lineWidth = 1;
+    ctx.font = "12px system-ui, sans-serif";
+
+    ctx.textAlign = "right";
+    for (let g = 0; g <= Y_MAX + 1e-9; g += 0.2) {
+      ctx.beginPath();
+      ctx.moveTo(M.left, toY(g));
+      ctx.lineTo(W - M.right, toY(g));
+      ctx.stroke();
+      ctx.fillText(g.toFixed(1), M.left - 6, toY(g) + 4);
+    }
+
+    ctx.textAlign = "center";
+    for (let t = 0; t <= T_END; t += 2) {
+      ctx.beginPath();
+      ctx.moveTo(toX(t), M.top);
+      ctx.lineTo(toX(t), H1 - M.bottom);
+      ctx.stroke();
+      ctx.fillText(t + " s", toX(t), H1 - 8);
+    }
+  }
+
+  function drawLine(xs, ys, color, width, dash) {
+    ctx.strokeStyle = color;
+    ctx.lineWidth = width;
+    ctx.setLineDash(dash || []);
+    ctx.beginPath();
+    for (let i = 0; i < xs.length; i++) {
+      if (i === 0) ctx.moveTo(toX(xs[i]), toY(ys[i]));
+      else ctx.lineTo(toX(xs[i]), toY(ys[i]));
+    }
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  // --- Drawing: control effort plot ---
+  function drawControl(times, controls) {
+    const h = H2 - M.top - M.bottom;
+    const toY2 = u => M.top + h - ((u + U_MAX) / (2 * U_MAX)) * h;
+
+    ctx2.strokeStyle = css("--grid");
+    ctx2.fillStyle = css("--mute");
+    ctx2.lineWidth = 1;
+    ctx2.font = "12px system-ui, sans-serif";
+    ctx2.textAlign = "right";
+    for (const g of [-U_MAX, 0, U_MAX]) {
+      ctx2.beginPath();
+      ctx2.moveTo(M.left, toY2(g));
+      ctx2.lineTo(W - M.right, toY2(g));
+      ctx2.stroke();
+      ctx2.fillText(g.toFixed(1), M.left - 6, toY2(g) + 4);
+    }
+
+    ctx2.strokeStyle = css("--ctl");
+    ctx2.lineWidth = 2;
+    ctx2.beginPath();
+    for (let i = 0; i < times.length; i++) {
+      if (i === 0) ctx2.moveTo(toX(times[i]), toY2(controls[i]));
+      else ctx2.lineTo(toX(times[i]), toY2(controls[i]));
+    }
+    ctx2.stroke();
+
+    ctx2.fillStyle = css("--mute");
+    ctx2.textAlign = "left";
+    ctx2.fillText("Control effort (u)", M.left + 6, M.top + 12);
+  }
+
+  // --- Metrics ---
+  function computeMetrics(times, outputs, r) {
+    if (outputs.some(y => !Number.isFinite(y))) {
+      return { unstable: true };
+    }
+
+    let peak = -Infinity;
+    let t10 = null;
+    let t90 = null;
+    let lastOutside = 0;
+
+    for (let i = 0; i < outputs.length; i++) {
+      const y = outputs[i];
+      if (y > peak) peak = y;
+      if (t10 === null && y >= 0.1 * r) t10 = times[i];
+      if (t90 === null && y >= 0.9 * r) t90 = times[i];
+      if (Math.abs(y - r) > 0.02 * r) lastOutside = times[i];
+    }
+
+    const finalY = outputs[outputs.length - 1];
+    const settled = Math.abs(finalY - r) <= 0.02 * r;
+    return {
+      rise: (t10 !== null && t90 !== null) ? (t90 - t10).toFixed(2) + " s" : "never",
+      overshoot: Math.max(0, (peak - r) / r * 100).toFixed(1) + "%",
+      settling: settled ? lastOutside.toFixed(2) + " s" : "not settled",
+      sse: (r - finalY).toFixed(3)
+    };
+  }
+
+  function showMetrics(m) {
+    const set = (id, text) => { document.getElementById(id).textContent = text; };
+    if (m.unstable) {
+      set("m-rise", "Unstable"); set("m-os", "–"); set("m-set", "–"); set("m-ss", "–");
+    } else {
+      set("m-rise", m.rise); set("m-os", m.overshoot); set("m-set", m.settling); set("m-ss", m.sse);
+    }
+  }
+
+  // --- Redraw everything ---
+  const setpoint = 1;
+
+  function redraw() {
+    setupCanvas(canvas, ctx, H1);
+    setupCanvas(canvas2, ctx2, H2);
+    ctx.clearRect(0, 0, W, H1);
+    ctx2.clearRect(0, 0, W, H2);
+
+    const result = simulate(setpoint);
+    drawGrid();
+    drawLine([0, T_END], [setpoint, setpoint], css("--ref"), 2, [6, 4]);
+    drawLine(result.times, result.outputs, css("--out"), 3);
+    drawControl(result.times, result.controls);
+    showMetrics(computeMetrics(result.times, result.outputs, setpoint));
+  }
+
+  // --- Wire up the controls ---
+  function bindSlider(id, onChange) {
+    const slider = document.getElementById(id);
+    const label = document.getElementById(id + "-val");
+    function update() {
+      onChange(Number(slider.value));
+      label.textContent = Number(slider.value).toFixed(2);
+      redraw();
+    }
+    slider.addEventListener("input", update);
+    update();
+  }
+
+  bindSlider("kp", value => { KP = value; });
+  bindSlider("ki", value => { KI = value; });
+  bindSlider("kd", value => { KD = value; });
+  bindSlider("umax", value => { U_MAX = value; });
+
+  document.getElementById("aw").addEventListener("change", e => {
+    ANTIWINDUP = e.target.checked;
+    redraw();
+  });
+  document.getElementById("plant").addEventListener("change", e => {
+    PLANT = e.target.value;
+    redraw();
+  });
+
+  // Redraw when the window resizes or the system switches between light and dark
+  window.addEventListener("resize", redraw);
+  window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", redraw);
+</script>
+</body>
+</html>
