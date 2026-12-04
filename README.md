@@ -2,7 +2,7 @@
 
 An interactive PID tuning simulator that runs in the browser. Drag the gains and watch the closed-loop step response change in real time.
 
-**Live demo:** https://pronto6ix.github.io/control-systems-playground/
+**Live demo:** https://pronto6ix.github.io/Control-Systems-Playground/
 
 ## What it does
 
